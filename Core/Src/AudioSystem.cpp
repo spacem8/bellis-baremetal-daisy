@@ -106,10 +106,11 @@ void InvalidateDCacheByAddrWords(int32_t* ptr, size_t words) {
 }
 
 float SampleToFloat(int32_t word) {
-  /* Shift 24-bit data [23:0] left by 8 to occupy [31:8]. 
-     This invokes the CPU's native signedness on bit 31. */
-  int32_t signed32 = word << 8;
-  return (float)signed32 / 2147483648.0f;
+  /* Safely extract 24 bits and sign-extend to 32 bits.
+     This works regardless of whether hardware puts data in bits 23..0 or 31..8. */
+  int32_t s24 = word & 0x00FFFFFF;
+  if (s24 & 0x00800000) s24 |= 0xFF000000;
+  return (float)s24 / 8388608.0f;
 }
 
 int32_t FloatToSample(float x) {

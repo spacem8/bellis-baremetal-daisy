@@ -114,6 +114,27 @@ static float estimateRxLevel(const int32_t* in_buffer, size_t frames) {
   return peak;
 }
 
+static void applyEncoderDeltas() {
+  for (int i = 0; i < 4; ++i) {
+    float d = enc_delta[i];
+    if (d == 0.0f) continue;
+    enc_delta[i] = 0.0f; /* Consume delta */
+    
+    if (bellis_current_mode == MODE_PLAY) {
+      if (i == 0) bellisMixHandleDominanceMove(0, d, mixDrums, mixSeq, mixBlend);
+      else if (i == 1) bellisMixHandleDominanceMove(1, d, mixDrums, mixSeq, mixBlend);
+      else if (i == 2) bellisMixHandleDominanceMove(2, d, mixDrums, mixSeq, mixBlend);
+      else if (i == 3) bellisVelocityApplyDelta(mixFX, d);
+    } else if (bellis_current_mode == MODE_FOCUS_FTG) {
+      if (i == 0) bellisVelocityApplyDelta(encFlanger, d);
+      else if (i == 1) bellisVelocityApplyDelta(encTrem, d);
+      else if (i == 2) bellisVelocityApplyDelta(encSwell, d);
+      else if (i == 3) bellisVelocityApplyDelta(encFuzz, d);
+    }
+    /* Simple dispatcher for other modes can be added here */
+  }
+}
+
 static void processAudioBlock(int32_t* out_buffer, const int32_t* in_buffer, size_t frames) {
   if (!out_buffer || frames == 0U) return;
   if (frames > AUDIO_BLOCK_SIZE) frames = AUDIO_BLOCK_SIZE;
@@ -168,7 +189,10 @@ static void processAudioBlock(int32_t* out_buffer, const int32_t* in_buffer, siz
       bellisStemsOnStepBoundary();
     }
 
-    float mono = in_buffer ? sai24ToFloat(in_buffer[i * 2U + 0U]) : 0.0f;
+    float in_l = in_buffer ? sai24ToFloat(in_buffer[i * 2U + 0U]) : 0.0f;
+    float in_r = in_buffer ? sai24ToFloat(in_buffer[i * 2U + 1U]) : 0.0f;
+    float mono = (in_l + in_r) * 0.5f;
+    
     bellisFreezeWriteRec(mono);
     float wf = 0.0f;
     float freeze_wet_linear = bellisFreezeWetLinear(wf);
@@ -183,8 +207,9 @@ static void processAudioBlock(int32_t* out_buffer, const int32_t* in_buffer, siz
     s_l_block[i] = l;
     s_r_block[i] = r;
 
-    out_buffer[i * 2U + 0U] = AudioSystem::FloatToSample(s_l_block[i] * kMasterOutputGain);
-    out_buffer[i * 2U + 1U] = AudioSystem::FloatToSample(s_r_block[i] * kMasterOutputGain);
+    static constexpr float kLiveGain = 0.20f;
+    out_buffer[i * 2U + 0U] = AudioSystem::FloatToSample(s_l_block[i] * kLiveGain);
+    out_buffer[i * 2U + 1U] = AudioSystem::FloatToSample(s_r_block[i] * kLiveGain);
   }
 }
 
@@ -288,6 +313,7 @@ int main(void)
 
   /* Infinite loop */
   uint32_t ui_last_ms = HAL_GetTick();
+  uint32_t poll_last_ms = HAL_GetTick();
   while (1)
   {
     if (s_audio_half_pending) {
@@ -311,13 +337,21 @@ int main(void)
     }
 
     const uint32_t now = HAL_GetTick();
+    
+    /* Fast poll (2ms) for encoders and physical inputs. */
+    if ((now - poll_last_ms) >= 2U) {
+      poll_last_ms = now;
+      bellisInputsUpdate();
+      bellisEncoderQuadraturePoll();
+      applyEncoderDeltas();
+      bellisMenuPollEncoders();
+    }
+
+    /* Slow poll (200ms) for UI and non-critical updates. */
     if ((now - ui_last_ms) >= 200U) {
       ui_last_ms = now;
       const GPIO_PinState rx_active = (s_rx_meter > 0.005f) ? GPIO_PIN_SET : GPIO_PIN_RESET;
       HAL_GPIO_WritePin(USER_LED_GPIO_Port, USER_LED_Pin, rx_active);
-      bellisInputsUpdate();
-      bellisEncoderQuadraturePoll();
-      bellisMenuPollEncoders();
       bellisApa106LedsPoll(false);
     }
   }
