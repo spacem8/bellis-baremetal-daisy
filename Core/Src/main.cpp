@@ -413,18 +413,11 @@ void PeriphCommonClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
-extern "C" void HAL_SAI_TxHalfCpltCallback(SAI_HandleTypeDef *hsai) {
-  if (hsai != &hsai_BlockA1) {
+extern "C" void HAL_SAI_RxHalfCpltCallback(SAI_HandleTypeDef *hsai) {
+  if (hsai != &hsai_BlockB1) {
     return;
   }
   ++s_tx_cb_count;
-  
-  /* Sync Master/Slave: Wait for the RX Slave DMA to finish writing the first half.
-     The RX DMA counter counts down from AUDIO_DMA_WORDS. When it crosses the half threshold, it's done. */
-  while (__HAL_DMA_GET_COUNTER(hsai_BlockB1.hdmarx) > (AUDIO_DMA_WORDS / 2)) {
-    __NOP();
-  }
-
 #if DEBUG_DIRECT_MONITOR
   int32_t* ping = &sai_tx_buffer[0];
   int32_t* rx_ping = &sai_rx_buffer[0];
@@ -436,26 +429,16 @@ extern "C" void HAL_SAI_TxHalfCpltCallback(SAI_HandleTypeDef *hsai) {
 #endif
 }
 
-extern "C" void HAL_SAI_TxCpltCallback(SAI_HandleTypeDef *hsai) {
-  if (hsai != &hsai_BlockA1) {
+extern "C" void HAL_SAI_RxCpltCallback(SAI_HandleTypeDef *hsai) {
+  if (hsai != &hsai_BlockB1) {
     return;
   }
   ++s_tx_cb_count;
-
-  /* Sync Master/Slave: Wait for the RX Slave DMA to finish writing the second half.
-     It counts down to 0 and wraps to AUDIO_DMA_WORDS. If it's a very low number, it hasn't wrapped yet. */
-  while (__HAL_DMA_GET_COUNTER(hsai_BlockB1.hdmarx) <= 32 && 
-         __HAL_DMA_GET_COUNTER(hsai_BlockB1.hdmarx) > 0) {
-    __NOP();
-  }
-
 #if DEBUG_DIRECT_MONITOR
   int32_t* pong = &sai_tx_buffer[AUDIO_BLOCK_SIZE * AUDIO_CHANNELS];
   int32_t* rx_pong = &sai_rx_buffer[AUDIO_BLOCK_SIZE * AUDIO_CHANNELS];
-  /* DMA just wrote RX half; invalidate cache before CPU reads it. */
   AudioSystem::InvalidateDCacheByAddrWords(rx_pong, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
   processAudioBlock(pong, rx_pong, AUDIO_BLOCK_SIZE);
-  /* CPU just wrote TX half; clean cache before DMA reads it. */
   AudioSystem::CleanDCacheByAddrWords(pong, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
 #else
   s_audio_full_pending = 1;
