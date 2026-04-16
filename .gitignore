@@ -1,0 +1,25 @@
+# STM32CubeIDE / Eclipse
+.metadata/
+.settings/
+.cproject
+.project
+Debug/
+Release/
+
+# Object files and executables
+*.o
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+*.su
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db

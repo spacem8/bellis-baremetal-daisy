@@ -1,0 +1,508 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.cpp
+  * @brief          : Main program body
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2026 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+/* Includes ------------------------------------------------------------------*/
+extern "C" {
+#include "main.h"
+#include "sai.h"
+#include "sdmmc.h"
+#include "tim.h"
+#include "usb_device.h"
+#include "gpio.h"
+#include "dma.h"
+#include "spi.h"
+}
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+#include "BellisApa106Leds.h"
+#include "BellisGuitarPre.h"
+#include "BellisInputs.h"
+#include "BellisMenu.h"
+#include "BellisMomFx.h"
+#include "BellisFreeze.h"
+#include "BellisPlayEncoders.h"
+#include "BellisPlayBus.h"
+#include "BellisRhythmSection.h"
+#include "BellisStems.h"
+#include "AudioSystem.h"
+#include "main.h"
+#include <cstddef>
+#include <cstring>
+#include <cstdint>
+/* USER CODE END Includes */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+#define AUDIO_BLOCK_SIZE AudioSystem::kAudioBlockSize
+#define AUDIO_CHANNELS AudioSystem::kAudioChannels
+#define AUDIO_DOUBLE_BUFFER AudioSystem::kAudioDoubleBuffer
+#define AUDIO_DMA_WORDS AudioSystem::kAudioDmaWords
+#define DEBUG_DIRECT_MONITOR 1U
+#define DEBUG_SAFE_SILENCE 0U
+#define DEBUG_RX_LED_METER 1U
+#define DEBUG_FORCE_TEST_TONE 0U
+
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+
+/* USER CODE BEGIN PV */
+static float s_drum_block[AUDIO_BLOCK_SIZE];
+static float s_seq_block[AUDIO_BLOCK_SIZE];
+static float s_mono_block[AUDIO_BLOCK_SIZE];
+static float s_l_block[AUDIO_BLOCK_SIZE];
+static float s_r_block[AUDIO_BLOCK_SIZE];
+using AudioSystem::sai_rx_buffer;
+using AudioSystem::sai_tx_buffer;
+static constexpr float kMasterOutputGain = 0.05f;
+static volatile uint8_t s_boot_stage = 0;
+static volatile uint8_t s_audio_half_pending = 0;
+static volatile uint8_t s_audio_full_pending = 0;
+static volatile float s_rx_meter = 0.0f;
+static volatile uint32_t s_tx_cb_count = 0;
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+void PeriphCommonClock_Config(void);
+/* USER CODE BEGIN PFP */
+
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+static inline float clampAudio(float x) {
+  if (x > 1.0f) return 1.0f;
+  if (x < -1.0f) return -1.0f;
+  return x;
+}
+
+static inline float sai24ToFloat(int32_t w) {
+  return AudioSystem::SampleToFloat(w);
+}
+
+static float estimateRxLevel(const int32_t* in_buffer, size_t frames) {
+  if (!in_buffer || frames == 0U) return 0.0f;
+  float peak = 0.0f;
+  for (size_t i = 0; i < frames; ++i) {
+    const float in_l = fabsf(sai24ToFloat(in_buffer[i * 2U + 0U]));
+    const float in_r = fabsf(sai24ToFloat(in_buffer[i * 2U + 1U]));
+    const float v = (in_l > in_r) ? in_l : in_r;
+    if (v > peak) peak = v;
+  }
+  return peak;
+}
+
+static void processAudioBlock(int32_t* out_buffer, const int32_t* in_buffer, size_t frames) {
+  if (!out_buffer || frames == 0U) return;
+  if (frames > AUDIO_BLOCK_SIZE) frames = AUDIO_BLOCK_SIZE;
+
+#if DEBUG_FORCE_TEST_TONE
+  static float phase = 0.0f;
+  static constexpr float kToneHz = 440.0f;
+  static constexpr float kAmp = 0.08f;
+  static constexpr float kSr = 48000.0f;
+  static constexpr float kTwoPi = 6.2831853071795864769f;
+  const float dphase = kTwoPi * kToneHz / kSr;
+  for (size_t i = 0; i < frames; ++i) {
+    const float s = kAmp * sinf(phase);
+    phase += dphase;
+    if (phase >= kTwoPi) phase -= kTwoPi;
+    const int32_t w = AudioSystem::FloatToSample(s);
+    out_buffer[i * 2U + 0U] = w;
+    out_buffer[i * 2U + 1U] = w;
+  }
+  return;
+#endif
+
+#if DEBUG_SAFE_SILENCE
+  for (size_t i = 0; i < frames; ++i) {
+    out_buffer[i * 2U + 0U] = 0;
+    out_buffer[i * 2U + 1U] = 0;
+  }
+  return;
+#endif
+
+#if DEBUG_DIRECT_MONITOR
+  static constexpr float kMonitorGain = 0.50f;
+  for (size_t i = 0; i < frames; ++i) {
+    const float in_l = in_buffer ? sai24ToFloat(in_buffer[i * 2U + 0U]) : 0.0f;
+    const float in_r = in_buffer ? sai24ToFloat(in_buffer[i * 2U + 1U]) : 0.0f;
+    const float mono = (in_l + in_r) * kMonitorGain;
+    const float safe = clampAudio(mono);
+    const int32_t s = AudioSystem::FloatToSample(safe);
+    out_buffer[i * 2U + 0U] = s;
+    out_buffer[i * 2U + 1U] = s;
+  }
+  return;
+#endif
+
+  bellisFreezeAudioBlockBegin(frames, mixBlend.value, encTempo.value);
+  bellisPlayBusBlockBegin(frames, mixDrums.value, mixSeq.value);
+  bellisStemsProcessBlock(s_drum_block, s_seq_block, frames);
+
+  const float guitar_duck_tgt = bellisGetGuitarDominanceDuck();
+  for (size_t i = 0; i < frames; ++i) {
+    if (bellisRhythmSectionAdvanceOneSample()) {
+      bellisStemsOnStepBoundary();
+    }
+
+    float mono = in_buffer ? sai24ToFloat(in_buffer[i * 2U + 0U]) : 0.0f;
+    bellisFreezeWriteRec(mono);
+    float wf = 0.0f;
+    float freeze_wet_linear = bellisFreezeWetLinear(wf);
+    bellisPlayBusProcessMono(mono, freeze_wet_linear, wf, encFuzz.value, encSwell.value, encTrem.value,
+                             encFlanger.value, s_drum_block[i], s_seq_block[i], drum_active, guitar_duck_tgt);
+
+    float l = mono;
+    float r = mono;
+    bellisMomFxStereoProcess(l, r);
+
+    s_mono_block[i] = mono;
+    s_l_block[i] = l;
+    s_r_block[i] = r;
+
+    out_buffer[i * 2U + 0U] = AudioSystem::FloatToSample(s_l_block[i] * kMasterOutputGain);
+    out_buffer[i * 2U + 1U] = AudioSystem::FloatToSample(s_r_block[i] * kMasterOutputGain);
+  }
+}
+
+/* USER CODE END 0 */
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+  /* Configure MPU after HAL init to keep early startup stable. */
+  s_boot_stage = 1;
+  /* Stage 2 means we're about to enter HAL_Init(). */
+  s_boot_stage = 2;
+  HAL_Init();
+  AudioSystem::ConfigureAudioMPU();
+  s_boot_stage = 3;
+  SystemClock_Config();
+  s_boot_stage = 4;
+  PeriphCommonClock_Config();
+  s_boot_stage = 5;
+  MX_GPIO_Init();
+  /* Raw early-life probe: drive both USER_LED and APA106 data pin as GPIO outputs. */
+  GPIO_InitTypeDef early_gpio = {0};
+  early_gpio.Pin = USER_LED_Pin;
+  early_gpio.Mode = GPIO_MODE_OUTPUT_PP;
+  early_gpio.Pull = GPIO_NOPULL;
+  early_gpio.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(USER_LED_GPIO_Port, &early_gpio);
+
+  early_gpio.Pin = APA106_DATA_Pin;
+  early_gpio.Mode = GPIO_MODE_OUTPUT_PP;
+  early_gpio.Pull = GPIO_NOPULL;
+  early_gpio.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(APA106_DATA_GPIO_Port, &early_gpio);
+
+  for (int i = 0; i < 3; ++i) {
+    HAL_GPIO_WritePin(USER_LED_GPIO_Port, USER_LED_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(APA106_DATA_GPIO_Port, APA106_DATA_Pin, GPIO_PIN_SET);
+    HAL_Delay(100);
+    HAL_GPIO_WritePin(USER_LED_GPIO_Port, USER_LED_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(APA106_DATA_GPIO_Port, APA106_DATA_Pin, GPIO_PIN_RESET);
+    HAL_Delay(100);
+  }
+
+  /* Force PCM3060 reset pin (PG3) high and allow wake-up time. */
+  HAL_GPIO_WritePin(GPIOG, GPIO_PIN_3, GPIO_PIN_SET);
+  HAL_Delay(10);
+  HAL_GPIO_WritePin(USER_LED_GPIO_Port, USER_LED_Pin, GPIO_PIN_SET);
+  s_boot_stage = 6;
+  MX_DMA_Init();
+  s_boot_stage = 7;
+  MX_SAI1_Init();
+  s_boot_stage = 8;
+  MX_SPI1_Init();
+
+  /* D2 buffer is NOLOAD; clear it explicitly after clocks/peripherals are up. */
+  memset(sai_tx_buffer, 0, sizeof(sai_tx_buffer));
+  memset(sai_rx_buffer, 0, sizeof(sai_rx_buffer));
+
+#ifdef PCM3060_RST_GPIO_Port
+  HAL_GPIO_WritePin(PCM3060_RST_GPIO_Port, PCM3060_RST_Pin, GPIO_PIN_SET);
+#elif defined(AK4556_RST_GPIO_Port)
+  HAL_GPIO_WritePin(AK4556_RST_GPIO_Port, AK4556_RST_Pin, GPIO_PIN_SET);
+#elif defined(CODEC_RST_GPIO_Port)
+  HAL_GPIO_WritePin(CODEC_RST_GPIO_Port, CODEC_RST_Pin, GPIO_PIN_SET);
+#endif
+
+  bellisStemsInit(48000.0f);
+  bellisFreezeInit(48000.0f);
+  bellisRhythmSectionInit();
+  bellisGuitarPreInit(48000.0f);
+  bellisPlayBusInit();
+  bellisPlayBusSyncTargets(mixDrums.value, mixSeq.value);
+  bellisMomFxInit(48000.0f);
+  bellisInputsInit();
+  bellisEncoderQuadratureInit();
+  bellisMenuInit();
+  bellisApa106LedsInit();
+
+  /* Prime both halves before DMA start to avoid stale cache lines at boot. */
+  processAudioBlock(&sai_tx_buffer[0], &sai_rx_buffer[0], AUDIO_BLOCK_SIZE);
+  processAudioBlock(&sai_tx_buffer[AUDIO_BLOCK_SIZE * AUDIO_CHANNELS],
+                    &sai_rx_buffer[AUDIO_BLOCK_SIZE * AUDIO_CHANNELS], AUDIO_BLOCK_SIZE);
+  s_boot_stage = 20;
+  if (!AudioSystem::Init()) {
+    s_boot_stage = 9 + AudioSystem::GetLastErrorCode();
+    Error_Handler();
+  }
+  s_boot_stage = 21;
+  AudioSystem::CleanDCacheByAddrWords(sai_tx_buffer, AUDIO_DMA_WORDS);
+  s_boot_stage = 22;
+  if (!AudioSystem::Start()) {
+    s_boot_stage = 9 + AudioSystem::GetLastErrorCode();
+    Error_Handler();
+  }
+  s_boot_stage = 23;
+  s_audio_half_pending = 0;
+  s_audio_full_pending = 0;
+
+  /* Infinite loop */
+  uint32_t ui_last_ms = HAL_GetTick();
+  while (1)
+  {
+    if (s_audio_half_pending) {
+      s_audio_half_pending = 0;
+      int32_t* ping = &sai_tx_buffer[0];
+      int32_t* rx_ping = &sai_rx_buffer[0];
+      AudioSystem::InvalidateDCacheByAddrWords(rx_ping, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
+      s_rx_meter = estimateRxLevel(rx_ping, AUDIO_BLOCK_SIZE);
+      processAudioBlock(ping, rx_ping, AUDIO_BLOCK_SIZE);
+      AudioSystem::CleanDCacheByAddrWords(ping, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
+    }
+
+    if (s_audio_full_pending) {
+      s_audio_full_pending = 0;
+      int32_t* pong = &sai_tx_buffer[AUDIO_BLOCK_SIZE * AUDIO_CHANNELS];
+      int32_t* rx_pong = &sai_rx_buffer[AUDIO_BLOCK_SIZE * AUDIO_CHANNELS];
+      AudioSystem::InvalidateDCacheByAddrWords(rx_pong, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
+      s_rx_meter = estimateRxLevel(rx_pong, AUDIO_BLOCK_SIZE);
+      processAudioBlock(pong, rx_pong, AUDIO_BLOCK_SIZE);
+      AudioSystem::CleanDCacheByAddrWords(pong, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
+    }
+
+    const uint32_t now = HAL_GetTick();
+    if ((now - ui_last_ms) >= 200U) {
+      ui_last_ms = now;
+      const GPIO_PinState rx_active = (s_rx_meter > 0.005f) ? GPIO_PIN_SET : GPIO_PIN_RESET;
+      HAL_GPIO_WritePin(USER_LED_GPIO_Port, USER_LED_Pin, rx_active);
+      bellisInputsUpdate();
+      bellisEncoderQuadraturePoll();
+      bellisMenuPollEncoders();
+      bellisApa106LedsPoll(false);
+    }
+  }
+}
+
+/**
+  * @brief System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+  /** Supply configuration update enable
+  */
+  HAL_PWREx_ConfigSupply(PWR_LDO_SUPPLY);
+
+  /** Configure the main internal regulator output voltage
+  */
+  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE0);
+
+  while(!__HAL_PWR_GET_FLAG(PWR_FLAG_VOSRDY)) {}
+
+  /** Initializes the RCC Oscillators according to the specified parameters
+  * in the RCC_OscInitTypeDef structure.
+  */
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI48|RCC_OSCILLATORTYPE_HSE;
+  RCC_OscInitStruct.HSEState = RCC_HSE_ON;
+  RCC_OscInitStruct.HSI48State = RCC_HSI48_ON;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+  RCC_OscInitStruct.PLL.PLLM = 1;
+  RCC_OscInitStruct.PLL.PLLN = 60;
+  RCC_OscInitStruct.PLL.PLLP = 2;
+  RCC_OscInitStruct.PLL.PLLQ = 20;
+  RCC_OscInitStruct.PLL.PLLR = 2;
+  RCC_OscInitStruct.PLL.PLLRGE = RCC_PLL1VCIRANGE_3;
+  RCC_OscInitStruct.PLL.PLLVCOSEL = RCC_PLL1VCOWIDE;
+  RCC_OscInitStruct.PLL.PLLFRACN = 0;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Initializes the CPU, AHB and APB buses clocks
+  */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2
+                              |RCC_CLOCKTYPE_D3PCLK1|RCC_CLOCKTYPE_D1PCLK1;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+  RCC_ClkInitStruct.SYSCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_HCLK_DIV2;
+  RCC_ClkInitStruct.APB3CLKDivider = RCC_APB3_DIV2;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_APB1_DIV2;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_APB2_DIV2;
+  RCC_ClkInitStruct.APB4CLKDivider = RCC_APB4_DIV2;
+
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/**
+  * @brief Peripherals Common Clock Configuration
+  * @retval None
+  */
+void PeriphCommonClock_Config(void)
+{
+  RCC_PeriphCLKInitTypeDef PeriphClkInitStruct = {0};
+
+  /** Initializes the peripherals clock
+  */
+  PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_SAI1;
+  /* Audio PLL for SAI1 with HSE = 25 MHz:
+   * fVCO = (25 / 5) * (78 + 5269/8192) = 393.216 MHz
+   * fPLL3P = 393.216 / 8 = 49.152 MHz (used by SAI kernel clock)
+   * With SAI master divider set to 0 (/2), MCLK becomes 24.576 MHz for 48 kHz audio. */
+  PeriphClkInitStruct.PLL3.PLL3M = 5;
+  PeriphClkInitStruct.PLL3.PLL3N = 78;
+  PeriphClkInitStruct.PLL3.PLL3P = 8;
+  PeriphClkInitStruct.PLL3.PLL3Q = 8;
+  PeriphClkInitStruct.PLL3.PLL3R = 8;
+  PeriphClkInitStruct.PLL3.PLL3RGE = RCC_PLL3VCIRANGE_3;
+  PeriphClkInitStruct.PLL3.PLL3VCOSEL = RCC_PLL3VCOWIDE;
+  PeriphClkInitStruct.PLL3.PLL3FRACN = 5269;
+  PeriphClkInitStruct.Sai1ClockSelection = RCC_SAI1CLKSOURCE_PLL3;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/* USER CODE BEGIN 4 */
+extern "C" void HAL_SAI_TxHalfCpltCallback(SAI_HandleTypeDef *hsai) {
+  if (hsai != &hsai_BlockA1) {
+    return;
+  }
+  ++s_tx_cb_count;
+  
+  /* Sync Master/Slave: Wait for the RX Slave DMA to finish writing the first half.
+     The RX DMA counter counts down from AUDIO_DMA_WORDS. When it crosses the half threshold, it's done. */
+  while (__HAL_DMA_GET_COUNTER(hsai_BlockB1.hdmarx) > (AUDIO_DMA_WORDS / 2)) {
+    __NOP();
+  }
+
+#if DEBUG_DIRECT_MONITOR
+  int32_t* ping = &sai_tx_buffer[0];
+  int32_t* rx_ping = &sai_rx_buffer[0];
+  AudioSystem::InvalidateDCacheByAddrWords(rx_ping, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
+  processAudioBlock(ping, rx_ping, AUDIO_BLOCK_SIZE);
+  AudioSystem::CleanDCacheByAddrWords(ping, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
+#else
+  s_audio_half_pending = 1;
+#endif
+}
+
+extern "C" void HAL_SAI_TxCpltCallback(SAI_HandleTypeDef *hsai) {
+  if (hsai != &hsai_BlockA1) {
+    return;
+  }
+  ++s_tx_cb_count;
+
+  /* Sync Master/Slave: Wait for the RX Slave DMA to finish writing the second half.
+     It counts down to 0 and wraps to AUDIO_DMA_WORDS. If it's a very low number, it hasn't wrapped yet. */
+  while (__HAL_DMA_GET_COUNTER(hsai_BlockB1.hdmarx) <= 32 && 
+         __HAL_DMA_GET_COUNTER(hsai_BlockB1.hdmarx) > 0) {
+    __NOP();
+  }
+
+#if DEBUG_DIRECT_MONITOR
+  int32_t* pong = &sai_tx_buffer[AUDIO_BLOCK_SIZE * AUDIO_CHANNELS];
+  int32_t* rx_pong = &sai_rx_buffer[AUDIO_BLOCK_SIZE * AUDIO_CHANNELS];
+  /* DMA just wrote RX half; invalidate cache before CPU reads it. */
+  AudioSystem::InvalidateDCacheByAddrWords(rx_pong, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
+  processAudioBlock(pong, rx_pong, AUDIO_BLOCK_SIZE);
+  /* CPU just wrote TX half; clean cache before DMA reads it. */
+  AudioSystem::CleanDCacheByAddrWords(pong, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
+#else
+  s_audio_full_pending = 1;
+#endif
+}
+/* USER CODE END 4 */
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
+  /* USER CODE BEGIN Error_Handler_Debug */
+  /* User can add his own implementation to report the HAL error return state */
+  auto spinDelay = [](uint32_t loops) {
+    for (volatile uint32_t i = 0; i < loops; ++i) {
+      __NOP();
+    }
+  };
+  __disable_irq();
+  while (1)
+  {
+    /* Blink stage number (1..n), then pause: identifies failing init step. */
+    for (uint8_t i = 0; i < s_boot_stage; ++i) {
+      HAL_GPIO_WritePin(USER_LED_GPIO_Port, USER_LED_Pin, GPIO_PIN_SET);
+      spinDelay(1200000U);
+      HAL_GPIO_WritePin(USER_LED_GPIO_Port, USER_LED_Pin, GPIO_PIN_RESET);
+      spinDelay(1200000U);
+    }
+    spinDelay(7000000U);
+  }
+  /* USER CODE END Error_Handler_Debug */
+}
+#ifdef USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  /* USER CODE BEGIN 6 */
+  /* User can add his own implementation to report the file name and line number,
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+  /* USER CODE END 6 */
+}
+#endif /* USE_FULL_ASSERT */
