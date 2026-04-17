@@ -324,7 +324,7 @@ float bellisGetGuitarDominanceDuck() {
   if (bellis_dom_credit <= 0) return 1.0f;
   float norm = (float)bellis_dom_credit * 0.01f;
   if (norm > 1.0f) norm = 1.0f;
-  return 1.0f - (norm * 0.80f);
+  return 1.0f - (norm * 0.85f);
 }
 
 void handleEncoder(int idx) {

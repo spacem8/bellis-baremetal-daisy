@@ -23,3 +23,7 @@ Release/
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# Build artifacts
+build/
+bin/

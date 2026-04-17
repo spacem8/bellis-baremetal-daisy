@@ -40,6 +40,8 @@ extern "C" {
 #include "BellisPlayBus.h"
 #include "BellisRhythmSection.h"
 #include "BellisStems.h"
+#include "BellisBassSynth.h"
+#include "BellisDrumSynth.h"
 #include "AudioSystem.h"
 #include "main.h"
 #include <cstddef>
@@ -92,17 +94,33 @@ void PeriphCommonClock_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-static inline float clampAudio(float x) {
+#define ITCM_CODE __attribute__((section(".itcmtext")))
+
+extern uint32_t _siitcmtext;
+extern uint32_t _sitcmtext;
+extern uint32_t _eitcmtext;
+
+static inline void copy_itcm_text() {
+  uint32_t *pSource = &_siitcmtext;
+  uint32_t *pDest = &_sitcmtext;
+  if (pSource != pDest) {
+    while (pDest < &_eitcmtext) {
+      *pDest++ = *pSource++;
+    }
+  }
+}
+
+ITCM_CODE static inline float clampAudio(float x) {
   if (x > 1.0f) return 1.0f;
   if (x < -1.0f) return -1.0f;
   return x;
 }
 
-static inline float sai24ToFloat(int32_t w) {
+ITCM_CODE static inline float sai24ToFloat(int32_t w) {
   return AudioSystem::SampleToFloat(w);
 }
 
-static float estimateRxLevel(const int32_t* in_buffer, size_t frames) {
+ITCM_CODE static float estimateRxLevel(const int32_t* in_buffer, size_t frames) {
   if (!in_buffer || frames == 0U) return 0.0f;
   float peak = 0.0f;
   for (size_t i = 0; i < frames; ++i) {
@@ -121,95 +139,54 @@ static void applyEncoderDeltas() {
     enc_delta[i] = 0.0f; /* Consume delta */
     
     if (bellis_current_mode == MODE_PLAY) {
-      if (i == 0) bellisMixHandleDominanceMove(0, d, mixDrums, mixSeq, mixBlend);
-      else if (i == 1) bellisMixHandleDominanceMove(1, d, mixDrums, mixSeq, mixBlend);
-      else if (i == 2) bellisMixHandleDominanceMove(2, d, mixDrums, mixSeq, mixBlend);
-      else if (i == 3) bellisVelocityApplyDelta(mixFX, d);
+      /* Master Volume is ENC1 (mixFX). Mixers are ENC2,3,4. */
+      if (i == 0) bellisVelocityApplyDelta(mixFX, d);
+      else if (i == 1) bellisMixHandleDominanceMove(0, d, mixDrums, mixSeq, mixBlend);
+      else if (i == 2) bellisMixHandleDominanceMove(1, d, mixDrums, mixSeq, mixBlend);
+      else if (i == 3) bellisMixHandleDominanceMove(2, d, mixDrums, mixSeq, mixBlend);
     } else if (bellis_current_mode == MODE_FOCUS_FTG) {
       if (i == 0) bellisVelocityApplyDelta(encFlanger, d);
       else if (i == 1) bellisVelocityApplyDelta(encTrem, d);
       else if (i == 2) bellisVelocityApplyDelta(encSwell, d);
       else if (i == 3) bellisVelocityApplyDelta(encFuzz, d);
     }
-    /* Simple dispatcher for other modes can be added here */
   }
 }
 
-static void processAudioBlock(int32_t* out_buffer, const int32_t* in_buffer, size_t frames) {
+ITCM_CODE static void processAudioBlock(int32_t* out_buffer, const int32_t* in_buffer, size_t frames) {
   if (!out_buffer || frames == 0U) return;
-  if (frames > AUDIO_BLOCK_SIZE) frames = AUDIO_BLOCK_SIZE;
-
-#if DEBUG_FORCE_TEST_TONE
-  static float phase = 0.0f;
-  static constexpr float kToneHz = 440.0f;
-  static constexpr float kAmp = 0.08f;
-  static constexpr float kSr = 48000.0f;
-  static constexpr float kTwoPi = 6.2831853071795864769f;
-  const float dphase = kTwoPi * kToneHz / kSr;
-  for (size_t i = 0; i < frames; ++i) {
-    const float s = kAmp * sinf(phase);
-    phase += dphase;
-    if (phase >= kTwoPi) phase -= kTwoPi;
-    const int32_t w = AudioSystem::FloatToSample(s);
-    out_buffer[i * 2U + 0U] = w;
-    out_buffer[i * 2U + 1U] = w;
-  }
-  return;
-#endif
-
-#if DEBUG_SAFE_SILENCE
-  for (size_t i = 0; i < frames; ++i) {
-    out_buffer[i * 2U + 0U] = 0;
-    out_buffer[i * 2U + 1U] = 0;
-  }
-  return;
-#endif
-
-#if DEBUG_DIRECT_MONITOR
-  static constexpr float kMonitorGain = 0.50f;
-  for (size_t i = 0; i < frames; ++i) {
-    const float in_l = in_buffer ? sai24ToFloat(in_buffer[i * 2U + 0U]) : 0.0f;
-    const float in_r = in_buffer ? sai24ToFloat(in_buffer[i * 2U + 1U]) : 0.0f;
-    const float mono = (in_l + in_r) * kMonitorGain;
-    const float safe = clampAudio(mono);
-    const int32_t s = AudioSystem::FloatToSample(safe);
-    out_buffer[i * 2U + 0U] = s;
-    out_buffer[i * 2U + 1U] = s;
-  }
-  return;
-#endif
-
+  bool drum_active = tdmSound[0].max_val > 0;
+  
   bellisFreezeAudioBlockBegin(frames, mixBlend.value, encTempo.value);
   bellisPlayBusBlockBegin(frames, mixDrums.value, mixSeq.value);
   bellisStemsProcessBlock(s_drum_block, s_seq_block, frames);
 
   const float guitar_duck_tgt = bellisGetGuitarDominanceDuck();
+  const float master_vol = (mixFX.value / mixFX.max_val) * kMasterOutputGain;
+
   for (size_t i = 0; i < frames; ++i) {
     if (bellisRhythmSectionAdvanceOneSample()) {
       bellisStemsOnStepBoundary();
     }
 
-    float in_l = in_buffer ? sai24ToFloat(in_buffer[i * 2U + 0U]) : 0.0f;
-    float in_r = in_buffer ? sai24ToFloat(in_buffer[i * 2U + 1U]) : 0.0f;
-    float mono = (in_l + in_r) * 0.5f;
-    
-    bellisFreezeWriteRec(mono);
     float wf = 0.0f;
-    float freeze_wet_linear = bellisFreezeWetLinear(wf);
-    bellisPlayBusProcessMono(mono, freeze_wet_linear, wf, encFuzz.value, encSwell.value, encTrem.value,
+    const float freeze_sig = bellisFreezeWetLinear(wf);
+    
+    const float in_l = in_buffer ? sai24ToFloat(in_buffer[i * 2U + 0U]) : 0.0f;
+    const float in_r = in_buffer ? sai24ToFloat(in_buffer[i * 2U + 1U]) : 0.0f;
+    float mono = (in_l + in_r) * 0.5f;
+
+    /* Write to freeze recorder. */
+    bellisFreezeWriteRec(mono);
+
+    /* Use full Bellis PlayBus for the final mix. */
+    bellisPlayBusProcessMono(mono, freeze_sig, wf, encFuzz.value, encSwell.value, encTrem.value,
                              encFlanger.value, s_drum_block[i], s_seq_block[i], drum_active, guitar_duck_tgt);
 
-    float l = mono;
-    float r = mono;
-    bellisMomFxStereoProcess(l, r);
-
-    s_mono_block[i] = mono;
-    s_l_block[i] = l;
-    s_r_block[i] = r;
-
-    static constexpr float kLiveGain = 0.20f;
-    out_buffer[i * 2U + 0U] = AudioSystem::FloatToSample(s_l_block[i] * kLiveGain);
-    out_buffer[i * 2U + 1U] = AudioSystem::FloatToSample(s_r_block[i] * kLiveGain);
+    /* Apply global master volume and output. */
+    const int32_t s = AudioSystem::FloatToSample(clampAudio(mono * master_vol));
+    out_buffer[i * 2U + 0U] = s;
+    out_buffer[i * 2U + 1U] = s;
   }
 }
 
@@ -226,6 +203,17 @@ int main(void)
   /* Stage 2 means we're about to enter HAL_Init(). */
   s_boot_stage = 2;
   HAL_Init();
+  
+  /* CRITICAL: Enable Flush-to-Zero (FTZ) and Denormals-Are-Zero (DAZ) in the FPU.
+     This prevents the CPU from hanging when DSP filters decay to near-zero values. */
+  uint32_t fpscr = __get_FPSCR();
+  fpscr |= (1UL << 24); /* FZ: Flush-To-Zero */
+  // The M7 FPU (FPv5-D16) might only use bit 24 for FTZ. Daisy also does this.
+  __set_FPSCR(fpscr);
+
+  /* CRITICAL: Copy ITCM text segment from FLASH to ITCM RAM before calling any code that uses it. */
+  copy_itcm_text();
+
   AudioSystem::ConfigureAudioMPU();
   s_boot_stage = 3;
   SystemClock_Config();
@@ -256,9 +244,11 @@ int main(void)
     HAL_Delay(100);
   }
 
-  /* Force PCM3060 reset pin (PG3) high and allow wake-up time. */
+  /* Force PCM3060 reset sequence: pull LOW, wait, then pull HIGH. */
+  HAL_GPIO_WritePin(GPIOG, GPIO_PIN_3, GPIO_PIN_RESET);
+  HAL_Delay(50);
   HAL_GPIO_WritePin(GPIOG, GPIO_PIN_3, GPIO_PIN_SET);
-  HAL_Delay(10);
+  HAL_Delay(50);
   HAL_GPIO_WritePin(USER_LED_GPIO_Port, USER_LED_Pin, GPIO_PIN_SET);
   s_boot_stage = 6;
   MX_DMA_Init();
@@ -282,6 +272,7 @@ int main(void)
   bellisStemsInit(48000.0f);
   bellisFreezeInit(48000.0f);
   bellisRhythmSectionInit();
+  bellisBassSynthInit(48000.0f);
   bellisGuitarPreInit(48000.0f);
   bellisPlayBusInit();
   bellisPlayBusSyncTargets(mixDrums.value, mixSeq.value);
@@ -318,22 +309,26 @@ int main(void)
   {
     if (s_audio_half_pending) {
       s_audio_half_pending = 0;
+#if !DEBUG_DIRECT_MONITOR
       int32_t* ping = &sai_tx_buffer[0];
       int32_t* rx_ping = &sai_rx_buffer[0];
       AudioSystem::InvalidateDCacheByAddrWords(rx_ping, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
       s_rx_meter = estimateRxLevel(rx_ping, AUDIO_BLOCK_SIZE);
       processAudioBlock(ping, rx_ping, AUDIO_BLOCK_SIZE);
       AudioSystem::CleanDCacheByAddrWords(ping, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
+#endif
     }
 
     if (s_audio_full_pending) {
       s_audio_full_pending = 0;
+#if !DEBUG_DIRECT_MONITOR
       int32_t* pong = &sai_tx_buffer[AUDIO_BLOCK_SIZE * AUDIO_CHANNELS];
       int32_t* rx_pong = &sai_rx_buffer[AUDIO_BLOCK_SIZE * AUDIO_CHANNELS];
       AudioSystem::InvalidateDCacheByAddrWords(rx_pong, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
       s_rx_meter = estimateRxLevel(rx_pong, AUDIO_BLOCK_SIZE);
       processAudioBlock(pong, rx_pong, AUDIO_BLOCK_SIZE);
       AudioSystem::CleanDCacheByAddrWords(pong, AUDIO_BLOCK_SIZE * AUDIO_CHANNELS);
+#endif
     }
 
     const uint32_t now = HAL_GetTick();
@@ -345,15 +340,22 @@ int main(void)
       bellisEncoderQuadraturePoll();
       applyEncoderDeltas();
       bellisMenuPollEncoders();
+      bellisFreezeLoopPoll();
     }
 
     /* Slow poll (200ms) for UI and non-critical updates. */
     if ((now - ui_last_ms) >= 200U) {
       ui_last_ms = now;
-      const GPIO_PinState rx_active = (s_rx_meter > 0.005f) ? GPIO_PIN_SET : GPIO_PIN_RESET;
-      HAL_GPIO_WritePin(USER_LED_GPIO_Port, USER_LED_Pin, rx_active);
-      bellisApa106LedsPoll(false);
+      /* Heartbeat LED. */
+      HAL_GPIO_TogglePin(USER_LED_GPIO_Port, USER_LED_Pin);
+      
+      const bool fs_active = bellisFsRawTip();
+      // s_rx_meter use for LED:
+      if (fs_active || s_rx_meter > 0.005f) {
+          HAL_GPIO_WritePin(USER_LED_GPIO_Port, USER_LED_Pin, GPIO_PIN_SET);
+      }
     }
+    bellisApa106LedsPoll(false);
   }
 }
 

@@ -2,6 +2,7 @@
 #include <cmath>
 
 /** Padé-lignende tanh — billigere end tanhf i hot loop (× pr. sample). */
+__attribute__((section(".itcmtext")))
 static inline float bellisPlayFastTanh(float x) {
   float x2 = x * x;
   float a = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
@@ -41,6 +42,7 @@ void bellisPlayBusBlockBegin(size_t block_samples, float mix_drums_tgt, float mi
   s_mix_seq_step = (mix_seq_tgt - s_mix_seq_sm) * inv;
 }
 
+__attribute__((section(".itcmtext")))
 void bellisPlayBusProcessMono(float& dry_io, float wet_linear_freeze, float wf, float enc_fuzz, float enc_swell,
                               float enc_trem, float enc_flanger, float drum_mix, float seq_raw,
                               bool drum_stem_audible, float guitar_duck_tgt) {
@@ -49,7 +51,9 @@ void bellisPlayBusProcessMono(float& dry_io, float wet_linear_freeze, float wf, 
 
   float wd = s_mix_drums_sm;
   float wd_above = fmaxf(wd - 0.01f, 0.0f);
-  float wd_shaped = powf(wd_above / 0.99f, 2.25f);
+  float wd_in = wd_above / 0.99f;
+  /* Fast approximation of powf(x, 2.25f) using sqrtf. Much faster than standard powf. */
+  float wd_shaped = wd_in * wd_in * sqrtf(sqrtf(wd_in));
   if (wd_shaped > 1.0f) wd_shaped = 1.0f;
   float ws = s_mix_seq_sm;
   if (wf < 0.0f) wf = 0.0f;
@@ -59,7 +63,7 @@ void bellisPlayBusProcessMono(float& dry_io, float wet_linear_freeze, float wf, 
   static const float kSeqGainDb2 = 1.2589254f; /* powf(10, 2/20) */
   float wet_merge = (wd_shaped * BELLIS_MIX_STEM_GAIN_DRUM * drum_mix) +
                     (ws * BELLIS_MIX_STEM_GAIN_SEQ * seq_raw * kSeqGainDb2) + wet_linear_freeze;
-  wet_merge = tanhf(wet_merge * BELLIS_WET_MERGE_TANH_IN);
+  wet_merge = bellisPlayFastTanh(wet_merge * BELLIS_WET_MERGE_TANH_IN);
 
   /* Freeze skal ikke trække headroom ned lige så hårdt — ellers “forsvinder” stems vs. freeze-wet. */
   float fx_stress = wd_shaped * 0.60f + ws * 0.90f + wf * 0.18f + enc_fuzz * 0.85f + enc_swell * 0.70f +

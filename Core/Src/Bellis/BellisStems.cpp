@@ -131,7 +131,7 @@ void bellisStemsOnStepBoundary() {
     }
   }
 }
-
+__attribute__((section(".itcmtext")))
 float bellisStemsDrumMixSample() {
   if (drum_active) {
     float k_sd = bellisDrumSynthStepLane(0);
@@ -144,6 +144,7 @@ float bellisStemsDrumMixSample() {
   return 0.0f;
 }
 
+__attribute__((section(".itcmtext")))
 float bellisStemsSeqRawSample() {
   static const float kSeqEnvAttack = 0.010f;
   static const float kSpeedSmooth = 0.012f;
@@ -159,8 +160,6 @@ float bellisStemsSeqRawSample() {
     speed_v3 += kSpeedSmooth * (speed_tgt_v3 - speed_v3);
     speed_v4 += kSpeedSmooth * (speed_tgt_v4 - speed_v4);
 
-    /* Før første freeze er play_buffer 0. Resonante filtre (SVF/sub) på uendeligt nul kan drive
-     * subnormale floats → meget dyr FPU og CPU-sult for USB/Serial (IDE monitor timeout). */
     if (!bellisFreezeIsActive()) {
       sq = 0.0f;
       seq_raw_sm += 0.05f * (sq - seq_raw_sm);
@@ -173,12 +172,12 @@ float bellisStemsSeqRawSample() {
     }
 
     const float f0 = bellisFreezeTesPitchHz();
-    const float dph0 = 2.0f * PI * f0 / sr_saved;
+    // Use local const if PI is not defined
+    const float dph0 = 6.2831853f * f0 / sr_saved;
     tesOscStepPhase(tes_ph1, speed_v1 * dph0);
     tesOscStepPhase(tes_ph2, speed_v2 * dph0);
     tesOscStepPhase(tes_ph3, speed_v3 * dph0);
     tesOscStepPhase(tes_ph4, speed_v4 * dph0);
-    /* ~samme lane-vægte som mar20b; kOsc dæmper sinuspids vs. gamle granular-niveau. */
     const float kOsc = 0.16f;
     float l_v1 = sinf(tes_ph1) * kOsc * 1.85f * env_sm_v1;
     float l_v2 = sinf(tes_ph2) * kOsc * 0.95f * env_sm_v2;
@@ -195,24 +194,20 @@ float bellisStemsSeqRawSample() {
     env_v3 *= (0.996f + tesDecay[2].value * 0.0039f);
     env_v4 *= (0.996f + tesDecay[3].value * 0.0039f);
   } else {
-    env_v1 *= 0.88f;
-    env_v2 *= 0.88f;
-    env_v3 *= 0.88f;
-    env_v4 *= 0.88f;
-    env_sm_v1 *= 0.90f;
-    env_sm_v2 *= 0.90f;
-    env_sm_v3 *= 0.90f;
-    env_sm_v4 *= 0.90f;
+    env_v1 *= 0.88f; env_v2 *= 0.88f; env_v3 *= 0.88f; env_v4 *= 0.88f;
+    env_sm_v1 *= 0.90f; env_sm_v2 *= 0.90f; env_sm_v3 *= 0.90f; env_sm_v4 *= 0.90f;
     seq_raw_sm *= 0.94f;
   }
   return sq;
 }
 
+__attribute__((section(".itcmtext")))
 void bellisStemsProcessFrame(float* drum_mix_out, float* seq_raw_out) {
   if (drum_mix_out) *drum_mix_out = bellisStemsDrumMixSample();
   if (seq_raw_out) *seq_raw_out = bellisStemsSeqRawSample();
 }
 
+__attribute__((section(".itcmtext")))
 void bellisStemsProcessBlock(float* drum_mix_out, float* seq_raw_out, size_t frames) {
   if (!drum_mix_out || !seq_raw_out) return;
   for (size_t i = 0; i < frames; ++i) {

@@ -104,29 +104,9 @@ static void printLayerAssignment(SystemMode mode, int enc, int layer) {
         const char* a[] = {"Sub pitch shift", "Bass pitch shift", "Mid pitch shift", "High pitch shift"};
         BELLIS_MENU_LOG("%s", a[enc]);
       } else {
-        const char* a[] = {"Sub rotation", "Bass rotation", "Mid rotation", "High rotation"};
-        BELLIS_MENU_LOG("%s", a[enc]);
       }
       break;
     case MODE_FOCUS_FTG:
-      if (layer == 1) {
-        const char* a[] = {
-            "Freeze phasor",
-            "Freeze Tremolo",
-            "Guitar OD (TS)",
-            "Guitar Fuzz"};
-        BELLIS_MENU_LOG("%s", a[enc]);
-      } else if (layer == 2) {
-        const char* a[] = {
-            "Freeze jitter",
-            "Bitcrush",
-            "Guitar delay line",
-            "Guitar EQ"};
-        BELLIS_MENU_LOG("%s", a[enc]);
-      } else {
-        const char* a[] = {"(TBD)", "(TBD)", "(TBD)", "(TBD)"};
-        BELLIS_MENU_LOG("%s", a[enc]);
-      }
       break;
     default:
       BELLIS_MENU_LOG("-");
@@ -280,13 +260,15 @@ static void enc4_longhold_return_to_play() {
   bellisReturnToPlayMode();
 }
 
-static void fs_seq_return_tap() {
-  if (!bellisTapFocusSuppressed()) bellisReturnToPlayMode();
-}
-
+#if BELLIS_FS2_TAP_USE_SEQ
 static void fs_seq_longhold_return() {
   if (!bellisTapFocusSuppressed()) bellisReturnToPlayMode();
 }
+#else
+static void fs_seq_return_tap() {
+  if (!bellisTapFocusSuppressed()) bellisReturnToPlayMode();
+}
+#endif
 
 void bellisMenuInit() {
   g_enc1_btn.onTap = enc1_tap;

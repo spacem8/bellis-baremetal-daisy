@@ -22,7 +22,7 @@ TARGET = Bellis_Migration_Test
 # debug build?
 DEBUG = 1
 # optimization
-OPT = -Og
+OPT = -O2
 
 
 #######################################
@@ -112,7 +112,16 @@ Core/Src/Bellis/BellisMomFx.cpp \
 Core/Src/Bellis/BellisMomBranches.cpp \
 Core/Src/Bellis/BellisApa106Leds.cpp
 
-CPP_SOURCES += DaisySP/Source/Synthesis/oscillator.cpp
+CPP_SOURCES += \
+$(wildcard DaisySP/Source/Synthesis/*.cpp) \
+$(wildcard DaisySP/Source/Filters/*.cpp) \
+$(wildcard DaisySP/Source/Drums/*.cpp) \
+$(wildcard DaisySP/Source/Effects/*.cpp) \
+$(wildcard DaisySP/Source/Control/*.cpp) \
+$(wildcard DaisySP/Source/Utility/*.cpp) \
+$(wildcard DaisySP/Source/Noise/*.cpp) \
+$(wildcard DaisySP/Source/PhysicalModeling/*.cpp) \
+$(wildcard DaisySP/Source/Dynamics/*.cpp)
 
 # ASM sources
 ASM_SOURCES =  \
@@ -181,6 +190,14 @@ C_INCLUDES =  \
 -ICore/Src/Bellis \
 -IDaisySP/Source \
 -IDaisySP/Source/Utility \
+-IDaisySP/Source/Synthesis \
+-IDaisySP/Source/Filters \
+-IDaisySP/Source/Drums \
+-IDaisySP/Source/Effects \
+-IDaisySP/Source/Control \
+-IDaisySP/Source/Noise \
+-IDaisySP/Source/PhysicalModeling \
+-IDaisySP/Source/Dynamics \
 -IDrivers/STM32H7xx_HAL_Driver/Inc \
 -IDrivers/STM32H7xx_HAL_Driver/Inc/Legacy \
 -IDrivers/CMSIS/Device/ST/STM32H7xx/Include \

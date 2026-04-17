@@ -57,7 +57,7 @@ _estack = ORIGIN(DTCMRAM) + LENGTH(DTCMRAM);    /* end of RAM */
 _sstack = _estack - _Min_Stack_Size;
 /* Generate a link error if heap and stack don't fit into RAM */
 _Min_Heap_Size = 0x1000;      /* required amount of heap  */
-_Min_Stack_Size = 0x400; /* required amount of stack */
+_Min_Stack_Size = 0x1000; /* required amount of stack (4KB) */
 
 /* Specify the memory areas */
 MEMORY
@@ -153,12 +153,15 @@ SECTIONS
   } >FLASH
 
   /* Critical timing code in ITCM RAM (0-wait execution) */
+  _siitcmtext = LOADADDR(.itcmtext);
   .itcmtext :
   {
     . = ALIGN(4);
+    _sitcmtext = .;
     *(.itcmtext)
     *(.itcmtext*)
     . = ALIGN(4);
+    _eitcmtext = .;
   } >ITCMRAM AT> FLASH
 
   /* used by the startup to initialize data */
@@ -194,6 +197,14 @@ SECTIONS
     _ebss = .;         /* define a global symbol at bss end */
     __bss_end__ = _ebss;
   } >DTCMRAM
+
+  .RAM_D1 (NOLOAD) :
+  {
+    . = ALIGN(4);
+    *(.RAM_D1)
+    *(.RAM_D1*)
+    . = ALIGN(4);
+  } >RAM
 
   .RAM_D2 (NOLOAD) :
   {
